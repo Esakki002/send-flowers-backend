@@ -20,7 +20,7 @@ RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "your_key_secret")
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "5000"))
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
-ROSE_PRICE_INR = int(os.getenv("ROSE_PRICE_INR", "100"))
+ROSE_PRICE_INR = int(os.getenv("ROSE_PRICE_INR", "99"))
 
 # Email settings - Resend API
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")

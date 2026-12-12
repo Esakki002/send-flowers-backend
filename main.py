@@ -16,9 +16,14 @@ from pydantic import BaseModel, Field
 import razorpay
 
 from config import (
+    APP_ENV,
+    RAZORPAY_MODE,
     RAZORPAY_KEY_ID,
     RAZORPAY_KEY_SECRET,
+    FRONTEND_MODE,
     FRONTEND_URL,
+    FRONTEND_PROD_URL,
+    FRONTEND_TEST_URL,
     ROSE_PRICE_INR,
     HOST,
     PORT,
@@ -44,10 +49,17 @@ async def lifespan(app: FastAPI):
     """Application lifespan context for startup and shutdown logging."""
     logger.info("==========================================================")
     logger.info("🌸 SendFlowers 3D Rose Platform Backend Starting Up")
+    logger.info(
+        "Environment: %s | Razorpay Mode: %s | Frontend Mode: %s",
+        APP_ENV,
+        RAZORPAY_MODE,
+        FRONTEND_MODE,
+    )
     logger.info("Host Binding: %s:%d | Frontend Origin: %s", HOST, PORT, FRONTEND_URL)
     logger.info("Standard Rose Price: ₹%d INR", ROSE_PRICE_INR)
     logger.info(
-        "Razorpay Gateway: %s",
+        "Razorpay Gateway (%s): %s",
+        RAZORPAY_MODE.upper(),
         "MOCK MODE (using test fallback)" if is_mock_key() else f"CONFIGURED ({RAZORPAY_KEY_ID[:10]}...)",
     )
     if RESEND_API_KEY:
@@ -76,13 +88,17 @@ app.add_middleware(RateLimitAndSecurityMiddleware)
 configured_origins = [orig.strip().rstrip("/") for orig in FRONTEND_URL.split(",") if orig.strip()]
 allowed_origins = list(set([
     *configured_origins,
+    FRONTEND_PROD_URL,
+    FRONTEND_TEST_URL,
+    "https://sendflowers.site",
+    "https://www.sendflowers.site",
+    "https://send-flowers-frontend.mesakkiappan02.workers.dev",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
     "http://localhost:5000",
     "http://127.0.0.1:5000",
-    "https://send-flowers-frontend.mesakkiappan02.workers.dev"
 ]))
 
 app.add_middleware(
@@ -158,6 +174,8 @@ async def health_check():
         "status": "healthy",
         "service": "sendflowers-backend",
         "razorpay_configured": razorpay_ready,
+        "razorpay_mode": RAZORPAY_MODE,
+        "frontend_mode": FRONTEND_MODE,
     }
 
 @app.api_route("/health", methods=["GET", "HEAD"], include_in_schema=False)
@@ -175,6 +193,8 @@ async def get_config():
     logger.info("Public configuration requested. Price: ₹%d, isMock: %s", ROSE_PRICE_INR, mock_mode)
     return {
         "razorpayKeyId": key_to_return,
+        "razorpayMode": RAZORPAY_MODE,
+        "frontendUrl": FRONTEND_URL,
         "priceInr": ROSE_PRICE_INR,
         "isMockMode": mock_mode,
     }
@@ -365,7 +385,7 @@ async def verify_payment(req: VerifyPaymentRequest):
         card_id = candidate
 
     # Determine base frontend URL: prioritize request frontendUrl/origin if provided, else FRONTEND_URL
-    raw_frontend = (req.frontendUrl or req.origin or FRONTEND_URL).split(",")[0].strip() or "https://send-flowers-frontend.mesakkiappan02.workers.dev"
+    raw_frontend = (req.frontendUrl or req.origin or FRONTEND_URL).split(",")[0].strip() or FRONTEND_URL
     frontend_base = raw_frontend.rstrip("/")
 
     # Construct the simple, short receiver share URL without bloated query parameters (e.g. https://.../sandal)

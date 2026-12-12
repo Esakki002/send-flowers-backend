@@ -1,0 +1,62 @@
+services:
+  - type: web
+    name: sendflowers-backend-prod
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_ENV
+        value: prod
+      - key: RAZORPAY_MODE
+        value: prod
+      - key: FRONTEND_MODE
+        value: prod
+      - key: FRONTEND_PROD_URL
+        value: https://sendflowers.site
+      - key: ROSE_PRICE_INR
+        value: "99"
+      - key: RAZORPAY_LIVE_KEY_ID
+        sync: false
+      - key: RAZORPAY_LIVE_KEY_SECRET
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        value: "SendFlowers <onboarding@resend.dev>"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
+
+  - type: web
+    name: sendflowers-backend-test
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_ENV
+        value: test
+      - key: RAZORPAY_MODE
+        value: test
+      - key: FRONTEND_MODE
+        value: test
+      - key: FRONTEND_TEST_URL
+        value: https://send-flowers-frontend.mesakkiappan02.workers.dev
+      - key: ROSE_PRICE_INR
+        value: "99"
+      - key: RAZORPAY_TEST_KEY_ID
+        sync: false
+      - key: RAZORPAY_TEST_KEY_SECRET
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        value: "SendFlowers <onboarding@resend.dev>"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false

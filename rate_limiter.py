@@ -42,6 +42,10 @@ class SlidingWindowRateLimiter:
             return ("create_order", 15, 60)
         elif path.startswith("/api/payment/verify-payment"):
             return ("verify_payment", 20, 60)
+        elif path.startswith("/api/coupon/validate"):
+            return ("coupon_validate", 10, 60)
+        elif path.startswith("/api/coupon/redeem"):
+            return ("coupon_redeem", 5, 60)
         elif path.startswith("/api/card"):
             return ("get_card", 80, 60)
         elif path.startswith("/api/orders"):

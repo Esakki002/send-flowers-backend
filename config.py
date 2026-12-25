@@ -58,6 +58,8 @@ else:
     FRONTEND_URL = FRONTEND_TEST_URL
 
 ROSE_PRICE_INR = int(os.getenv("ROSE_PRICE_INR", "99"))
+# Set to an empty string to disable the reusable promotional coupon.
+FREE_ROSE_COUPON_CODE = os.getenv("FREE_ROSE_COUPON_CODE", "SENDFLOWERTOYOURPARTNER99").strip().upper()
 
 # Email settings - Resend API
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")

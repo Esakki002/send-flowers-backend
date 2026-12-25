@@ -81,3 +81,6 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 ORDERS_FILE = DATA_DIR / "orders.json"
+
+# Dedicated secret configured independently of the Razorpay API keys.
+RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="240" viewBox="0 0 560 240">
+  <title>SendFlowers rose and letter illustration</title>
+  <defs>
+    <linearGradient id="envelope" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fff9f5"/><stop offset="1" stop-color="#f8e2d7"/></linearGradient>
+    <linearGradient id="petal" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#c96c77"/><stop offset="1" stop-color="#96384e"/></linearGradient>
+  </defs>
+  <rect width="560" height="240" rx="22" fill="#f9eae5"/>
+  <circle cx="280" cy="118" r="103" fill="#f5dcd5"/>
+  <circle cx="280" cy="118" r="88" fill="none" stroke="#deb0a7" stroke-width="1.2" stroke-dasharray="3 8"/>
+  <path d="M200 190h160" stroke="#d7b0a4" stroke-width="2" stroke-linecap="round"/>
+  <!-- A rose nestled in a handwritten envelope; vector art authored for SendFlowers. -->
+  <path d="M214 119l66-43 66 43v68H214z" fill="#e7bfaf" stroke="#b98c80" stroke-width="2"/>
+  <rect x="232" y="78" width="96" height="89" rx="5" fill="#fffaf6" stroke="#ceb0a3" stroke-width="1.8" transform="rotate(-7 280 122)"/>
+  <path d="M283 145c-6-28-5-49-2-78" stroke="#55745e" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <path d="M279 118c-18-10-30-8-37-22 18-2 33 5 37 22zM282 130c18-19 33-18 43-23-5 16-22 24-43 23z" fill="#7c9271" stroke="#55745e" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M278 75c-30-7-34-34-10-40 5-13 22-18 31-7 16-1 27 11 22 24-4 14-21 25-43 23z" fill="url(#petal)" stroke="#8b344a" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M268 35c-3 14 5 23 18 25 16 3 25-14 18-23-5-7-15-7-21-2-5 4-4 10 2 13 6 3 12-2 9-7M251 50c7 17 26 24 43 19M313 47c5 10-3 18-19 23" fill="none" stroke="#f1b0b1" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M214 120l66 44 66-44v66c0 4-3 7-7 7H221c-4 0-7-3-7-7z" fill="url(#envelope)" stroke="#b98c80" stroke-width="2.1" stroke-linejoin="round"/>
+  <path d="M214 186l52-42M346 186l-52-42" fill="none" stroke="#d5a89b" stroke-width="1.6"/>
+  <circle cx="280" cy="164" r="11" fill="#983e55"/>
+  <path d="M275 164l3 3 6-6" fill="none" stroke="#fff5ed" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M182 94h18m-9-9v18M370 70h15m-7.5-7.5v15M380 153h11m-5.5-5.5v11" stroke="#b57078" stroke-width="1.8" stroke-linecap="round"/>
+  <circle cx="202" cy="59" r="3" fill="#c58c8e"/><circle cx="358" cy="191" r="2.5" fill="#c58c8e"/><circle cx="174" cy="156" r="2.5" fill="#c58c8e"/>
+</svg>

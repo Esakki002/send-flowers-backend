@@ -12,6 +12,8 @@ from contextlib import asynccontextmanager
 import logging
 
 from fastapi import FastAPI, HTTPException, status, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
@@ -38,6 +40,7 @@ from config import (
 )
 import database
 from email_service import send_rose_email
+from gift_options import GiftOptions, prepare_new_options, stored_options, lock_metadata, timed_email_content
 from rate_limiter import RateLimitAndSecurityMiddleware
 
 # Configure structured logging for the entire backend application
@@ -88,6 +91,13 @@ app = FastAPI(
 @app.exception_handler(database.StorageUnavailable)
 async def storage_unavailable(request: Request, exc: database.StorageUnavailable):
     return JSONResponse(status_code=503, content={"detail": "Payment verification temporarily unavailable. Retry without paying again."}, headers={"Retry-After": "5"})
+
+@app.exception_handler(RequestValidationError)
+async def sanitized_gift_validation(request: Request, exc: RequestValidationError):
+    if request.url.path in ("/api/payment/create-order", "/api/payment/verify-payment", "/api/coupon/redeem"):
+        # FastAPI's default 422 contains the rejected input (including photos and private messages).
+        return JSONResponse(status_code=422, content={"detail": "Invalid gift or checkout details. Check the photo, countdown and required fields."}, headers={"Cache-Control": "no-store"})
+    return await request_validation_exception_handler(request, exc)
 
 # 1. Security headers & Rate limiting middleware
 app.add_middleware(RateLimitAndSecurityMiddleware)
@@ -173,6 +183,7 @@ async def browser_analytics_event(request: Request):
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 class CreateOrderRequest(BaseModel):
+    giftOptions: Optional[GiftOptions] = None
     analyticsSource: Optional[str] = None
 
     @field_validator("analyticsSource", mode="before")
@@ -253,6 +264,11 @@ async def redeem_coupon(req: CouponRedeemRequest):
     order_id = "coupon_" + hashlib.sha256(
         f"{req.deviceId}:{req.redemptionId}".encode("utf-8")
     ).hexdigest()
+    # Retries after a previously accepted countdown has matured retain the original card.
+    previous = await database.get_order_by_id(order_id)
+    if previous and previous.get("status") == "REDEEMED" and previous.get("device_id") == req.deviceId:
+        return _coupon_response(previous)
+    options = prepare_new_options(req.giftOptions)
     card_id = f"rose-{secrets.token_hex(16)}"
     share_url = f"{frontend_base}/{card_id}"
     order = {
@@ -274,17 +290,20 @@ async def redeem_coupon(req: CouponRedeemRequest):
         "paid_at": datetime.now(timezone.utc).isoformat(),
         "email_result": None,
     }
+    if options is not None:
+        order["gift_options"] = options.model_dump(exclude_none=True)
     stored, created = await database.create_coupon_order(order)
     if not created:
         return _coupon_response(stored)
     log_conversion("free_verified", 0, req.analyticsSource)
     if req.delivery == "email":
         try:
+            sender, recipient, content = timed_email_content(stored, req.senderName, req.recipientName, req.message, req.language)
             email_result = await send_rose_email(
                 to_email=email,
-                sender_name=req.senderName,
-                recipient_name=req.recipientName,
-                message=req.message,
+                sender_name=sender,
+                recipient_name=recipient,
+                message=content,
                 share_url=share_url,
                 language=req.language,
             )
@@ -367,6 +386,7 @@ async def get_config():
 @app.post("/api/payment/create-order")
 async def create_payment_order(req: CreateOrderRequest):
     """Create a new payment order via Razorpay or generate a mock test order."""
+    req = req.model_copy(update={"giftOptions": prepare_new_options(req.giftOptions)})
     price_in_rupees = ROSE_PRICE_INR
     amount_in_paise = price_in_rupees * 100
     currency = "INR"
@@ -377,9 +397,7 @@ async def create_payment_order(req: CreateOrderRequest):
     recovery_hash = hashlib.sha256(recovery_token.encode()).hexdigest()
 
     logger.info(
-        "Processing create-order: sender='%s', recipient='%s', delivery='%s', price=₹%d (%d paise)",
-        req.senderName,
-        req.recipientName,
+        "Processing create-order: delivery='%s', price=₹%d (%d paise)",
         req.delivery,
         price_in_rupees,
         amount_in_paise,
@@ -402,7 +420,7 @@ async def create_payment_order(req: CreateOrderRequest):
             "status": "created",
             "is_mock": True,
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "details": req.model_dump(exclude={"amount"}),
+            "details": req.model_dump(exclude={"amount"}, exclude_none=True),
             "recovery_hash": recovery_hash,
         }
         await database.save_order(order_record)
@@ -430,11 +448,8 @@ async def create_payment_order(req: CreateOrderRequest):
             "amount": amount_in_paise,
             "currency": currency,
             "receipt": receipt_id,
-            "notes": {
-                "senderName": req.senderName,
-                "recipientName": req.recipientName,
-                "delivery": req.delivery,
-            },
+            # Gift details stay in our order record and need not go to Razorpay.
+            "notes": {"delivery": req.delivery},
         }
         order = client.order.create(data=order_data)
         if order.get("amount") != amount_in_paise or order.get("currency") != currency:
@@ -456,7 +471,7 @@ async def create_payment_order(req: CreateOrderRequest):
             "status": "created",
             "is_mock": False,
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "details": req.model_dump(exclude={"amount"}),
+            "details": req.model_dump(exclude={"amount"}, exclude_none=True),
             "recovery_hash": recovery_hash,
         }
         await database.save_order(order_record)
@@ -473,16 +488,10 @@ async def create_payment_order(req: CreateOrderRequest):
     except database.StorageUnavailable:
         raise
     except Exception as e:
-        logger.error(
-            "Failed to create Razorpay order for sender '%s' to '%s': %s",
-            req.senderName,
-            req.recipientName,
-            e,
-            exc_info=True,
-        )
+        logger.error("Failed to create Razorpay order (%s)", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create Razorpay order: {str(e)}",
+            detail="Failed to create Razorpay order.",
         )
 
 def _pending():
@@ -555,8 +564,9 @@ async def _finalize_payment(order, payment_id):
         log_conversion("paid_verified", saved["amount"], gift.analyticsSource)
     if winner and gift.delivery == "email" and gift.email:
         try:
-            result = await send_rose_email(to_email=gift.email, sender_name=gift.senderName,
-                recipient_name=gift.recipientName, message=gift.message, share_url=share_url, language=gift.language)
+            sender, recipient, content = timed_email_content(saved, gift.senderName, gift.recipientName, gift.message, gift.language)
+            result = await send_rose_email(to_email=gift.email, sender_name=sender,
+                recipient_name=recipient, message=content, share_url=share_url, language=gift.language)
         except Exception:
             result = {"success": False, "status": "error"}
         saved["email_result"] = result
@@ -637,50 +647,63 @@ async def payment_webhook(request: Request):
     return {"received": True}
 
 @app.get("/api/orders")
-async def get_orders(device_id: Optional[str] = None, email: Optional[str] = None):
+async def get_orders(device_id: Optional[str] = None, email: Optional[str] = None, response: Response = None):
     """Retrieve paid orders for the specific user/device or matching email."""
-    logger.info("Orders query received: device_id='%s', email='%s'", device_id, email)
-    all_orders = await database.get_all_orders()
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store, private"
+    if not device_id and not email:
+        return []
+    all_orders = await database.get_orders_for_owner(device_id=device_id, email=email)
     paid_orders = [o for o in all_orders if o.get("status") in ("PAID", "REDEEMED")]
-
     if device_id:
         paid_orders = [o for o in paid_orders if o.get("device_id") == device_id]
-        logger.debug("Filtered %d orders matching device_id='%s'", len(paid_orders), device_id)
-    elif email:
-        email_clean = email.strip().lower()
-        paid_orders = [o for o in paid_orders if (o.get("email") or "").strip().lower() == email_clean]
-        logger.debug("Filtered %d orders matching email='%s'", len(paid_orders), email_clean)
     else:
-        logger.debug("Neither device_id nor email was supplied. Returning empty orders list for privacy.")
-        return []
+        email_clean = email.strip().lower()
+        # Legacy email lookup remains supported, but it is unauthenticated:
+        # enhanced cards are device-history-only to protect private bearer links.
+        paid_orders = [o for o in paid_orders if (o.get("email") or "").strip().lower() == email_clean and stored_options(o) is None]
 
     paid_orders.sort(key=lambda x: x.get("paid_at") or x.get("created_at") or "", reverse=True)
-    logger.info("Returning %d paid orders for query (device_id='%s', email='%s')", len(paid_orders), device_id, email)
-    return [{k: v for k, v in o.items() if k != "recovery_hash"} for o in paid_orders]
+    logger.debug("Returning %d completed orders for history", len(paid_orders))
+    history = []
+    for o in paid_orders:
+        locked = lock_metadata(o)
+        if locked:
+            # Email lookup is not proof of sender identity. Never expose private
+            # contents, nested raw data or any delivery results before unlock.
+            visible = {k: o.get(k) for k in ("order_id", "card_id", "share_url", "status", "amount", "amount_paise", "currency", "delivery", "paid_at", "created_at")}
+            visible.update(locked, sender_name="", recipient_name=("பூட்டப்பட்ட பரிசு" if locked["language"] == "ta" else "Locked gift"), message="")
+            history.append(visible)
+        elif stored_options(o) is not None:
+            # Enhanced history has a small stable projection; never expose photo,
+            # audio, nested details, sender device ID or stored payment recovery data.
+            item = {k:o.get(k) for k in ("order_id", "card_id", "share_url", "status", "amount", "amount_paise", "currency", "delivery", "paid_at", "created_at", "sender_name", "recipient_name", "message", "email")}
+            history.append(item)
+        else:
+            history.append({k: v for k, v in o.items() if k != "recovery_hash"})
+    return history
 
 @app.get("/api/card/{card_id}")
-async def get_card(card_id: str):
+async def get_card(card_id: str, response: Response = None):
     """Retrieve card details by card_id from local JSON store."""
-    logger.info("Lookup requested for rose card_id='%s'", card_id)
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store, private"
     order = await database.get_order_by_card_id(card_id)
     if (not order
         or order.get("status") not in ("PAID", "REDEEMED")
         or ((order.get("status") == "REDEEMED"
             or re.fullmatch(r"rose-[0-9a-fA-F]{32}", order.get("card_id") or ""))
             and (order.get("card_id") or "").lower() != card_id.strip().lower())):
-        logger.warning("Rose card not found: card_id='%s'", card_id)
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Rose card not found",
         )
 
+    locked = lock_metadata(order)
+    if locked:
+        return locked
     details = order.get("details") or {}
-    logger.debug(
-        "Successfully retrieved rose card '%s' (recipient='%s', sender='%s')",
-        card_id,
-        order.get("recipient_name") or details.get("recipientName"),
-        order.get("sender_name") or details.get("senderName"),
-    )
+    options = stored_options(order)
     return {
         "senderName": order.get("sender_name") or details.get("senderName", ""),
         "recipientName": order.get("recipient_name") or details.get("recipientName", ""),
@@ -689,4 +712,5 @@ async def get_card(card_id: str):
         "delivery": order.get("delivery") or details.get("delivery", "link"),
         "audioData": order.get("audio_data") or details.get("audioData") or order.get("audioData", ""),
         "created_at": order.get("paid_at") or order.get("created_at"),
+        **({"giftOptions": options} if options is not None else {}),
     }

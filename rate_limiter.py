@@ -40,6 +40,8 @@ class SlidingWindowRateLimiter:
         """
         if path.startswith("/api/payment/create-order"):
             return ("create_order", 15, 60)
+        elif path == "/api/analytics/event":
+            return ("browser_analytics", 180, 60)
         elif path.startswith("/api/payment/verify-payment"):
             return ("verify_payment", 20, 60)
         elif path.startswith("/api/payment/recover"):
@@ -66,7 +68,9 @@ class SlidingWindowRateLimiter:
             return
 
         bucket, max_requests, window = self._get_route_bucket(path)
-        client_ip = self._get_client_ip(request)
+        # Aggregate analytics uses a shared per-process bucket: no IP extraction,
+        # identifiers, or analytics-specific IP logging.
+        client_ip = "aggregate" if bucket == "browser_analytics" else self._get_client_ip(request)
         key = f"{client_ip}:{bucket}"
         now = time.time()
 

@@ -1,3 +1,5 @@
+import asyncio
+import json
 import hmac
 import hashlib
 import secrets
@@ -9,8 +11,8 @@ from typing import Optional, Dict, Any
 from contextlib import asynccontextmanager
 import logging
 
-from fastapi import FastAPI, HTTPException, status
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, status, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import razorpay
@@ -26,6 +28,7 @@ from config import (
     FRONTEND_TEST_URL,
     ROSE_PRICE_INR,
     FREE_ROSE_COUPON_CODE,
+    RAZORPAY_WEBHOOK_SECRET,
     HOST,
     PORT,
     RESEND_API_KEY,
@@ -82,6 +85,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+@app.exception_handler(database.StorageUnavailable)
+async def storage_unavailable(request: Request, exc: database.StorageUnavailable):
+    return JSONResponse(status_code=503, content={"detail": "Payment verification temporarily unavailable. Retry without paying again."}, headers={"Retry-After": "5"})
+
 # 1. Security headers & Rate limiting middleware
 app.add_middleware(RateLimitAndSecurityMiddleware)
 
@@ -123,6 +130,9 @@ class CreateOrderRequest(BaseModel):
     amount: Optional[int] = Field(None, ge=1, le=100000)
     deviceId: Optional[str] = Field(None, max_length=128)
     audioData: Optional[str] = Field(None, max_length=5_000_000)
+
+    frontendUrl: Optional[str] = Field(None, max_length=500)
+    origin: Optional[str] = Field(None, max_length=500)
 
 class VerifyPaymentRequest(BaseModel):
     razorpay_order_id: str = Field(..., max_length=128)
@@ -302,7 +312,10 @@ async def create_payment_order(req: CreateOrderRequest):
     amount_in_paise = price_in_rupees * 100
     currency = "INR"
 
+    database.require_storage()
     receipt_id = f"rcpt_{secrets.token_hex(6)}"
+    recovery_token = secrets.token_urlsafe(32)
+    recovery_hash = hashlib.sha256(recovery_token.encode()).hexdigest()
 
     logger.info(
         "Processing create-order: sender='%s', recipient='%s', delivery='%s', price=₹%d (%d paise)",
@@ -331,6 +344,7 @@ async def create_payment_order(req: CreateOrderRequest):
             "is_mock": True,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "details": req.model_dump(exclude={"amount"}),
+            "recovery_hash": recovery_hash,
         }
         await database.save_order(order_record)
         logger.info(
@@ -341,6 +355,7 @@ async def create_payment_order(req: CreateOrderRequest):
         )
         return {
             "orderId": mock_order_id,
+            "recoveryToken": recovery_token,
             "amount": amount_in_paise,
             "amountInRupees": price_in_rupees,
             "currency": currency,
@@ -363,6 +378,8 @@ async def create_payment_order(req: CreateOrderRequest):
             },
         }
         order = client.order.create(data=order_data)
+        if order.get("amount") != amount_in_paise or order.get("currency") != currency:
+            raise ValueError("Provider order amount or currency mismatch")
         logger.info(
             "Razorpay order created successfully: order_id='%s', amount=%d paise (₹%d), receipt='%s'",
             order["id"],
@@ -381,17 +398,21 @@ async def create_payment_order(req: CreateOrderRequest):
             "is_mock": False,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "details": req.model_dump(exclude={"amount"}),
+            "recovery_hash": recovery_hash,
         }
         await database.save_order(order_record)
 
         return {
             "orderId": order["id"],
+            "recoveryToken": recovery_token,
             "amount": order["amount"],
             "amountInRupees": price_in_rupees,
             "currency": order["currency"],
             "keyId": RAZORPAY_KEY_ID,
             "isMock": False,
         }
+    except database.StorageUnavailable:
+        raise
     except Exception as e:
         logger.error(
             "Failed to create Razorpay order for sender '%s' to '%s': %s",
@@ -405,187 +426,154 @@ async def create_payment_order(req: CreateOrderRequest):
             detail=f"Failed to create Razorpay order: {str(e)}",
         )
 
+def _pending():
+    return HTTPException(status_code=409, detail="Payment authorized; awaiting capture. Retry verification without paying again.", headers={"Retry-After": "5"})
+
+def _temporary():
+    return HTTPException(status_code=503, detail="Payment verification temporarily unavailable. Retry without paying again.", headers={"Retry-After": "5"})
+
+def _paid_response(order):
+    return {"success": True, "cardId": order["card_id"], "shareUrl": order["share_url"],
+            "delivery": order["delivery"], "emailResult": order.get("email_result"),
+            "message": "Payment verified and rose card created successfully!"}
+
+def _validate_saved_order(order, order_id):
+    if (not order or order.get("status") not in ("created", "PAID")
+        or not isinstance(order.get("amount_paise"), int)
+        or order["amount_paise"] <= 0 or not isinstance(order.get("amount"), (int, float))
+        or order["amount"] * 100 != order["amount_paise"]
+        or (order.get("status") == "created" and order["amount"] != ROSE_PRICE_INR)
+        or order.get("currency") != "INR"):
+        raise HTTPException(status_code=400, detail="Invalid payment order.")
+    mock = order.get("is_mock") is True and order_id.startswith("order_mock_")
+    if (order_id.startswith("order_mock_") or order.get("is_mock")) and not (mock and mock_payments_allowed()):
+        raise HTTPException(status_code=400, detail="Invalid payment order.")
+    return mock
+
+def _validate_captured(payment, order, payment_id):
+    if (payment.get("id") != payment_id or payment.get("order_id") != order["order_id"]
+        or payment.get("amount") != order["amount_paise"] or payment.get("currency") != order["currency"]):
+        raise HTTPException(status_code=400, detail="Payment does not match the stored order.")
+    if payment.get("status") == "authorized":
+        raise _pending()
+    if payment.get("status") != "captured" or payment.get("captured") is not True:
+        raise HTTPException(status_code=400, detail="Payment has not been captured.")
+    if payment.get("amount_refunded", 0):
+        raise HTTPException(status_code=400, detail="Payment has been refunded.")
+
+async def _fetch_payment(payment_id):
+    try:
+        return await asyncio.to_thread(get_razorpay_client().payment.fetch, payment_id)
+    except Exception:
+        raise _temporary()
+
+async def _finalize_payment(order, payment_id):
+    if order.get("status") == "PAID":
+        if order.get("payment_id") != payment_id:
+            raise HTTPException(status_code=400, detail="Invalid payment order.")
+        return _paid_response(order)
+    # All content comes from the saved create-order record, not from a callback.
+    details = order.get("details") or {}
+    try:
+        gift = CreateOrderRequest(**details)
+    except Exception:
+        raise _temporary()
+    frontend_base = (gift.frontendUrl or gift.origin or FRONTEND_URL.split(",")[0]).strip().rstrip("/")
+    if APP_ENV in ("prod", "production", "live") or frontend_base not in allowed_origins:
+        frontend_base = FRONTEND_URL.split(",")[0].strip().rstrip("/")
+    # Random IDs also avoid concurrent name collisions; legacy URLs remain unchanged.
+    card_id = "rose-" + secrets.token_hex(16)
+    share_url = f"{frontend_base}/{card_id}"
+    finalized = {**order, "payment_id": payment_id, "status": "PAID", "card_id": card_id,
+        "device_id": gift.deviceId or "", "sender_name": gift.senderName, "recipient_name": gift.recipientName,
+        "message": gift.message, "language": gift.language, "email": gift.email, "delivery": gift.delivery,
+        "audio_data": gift.audioData or "", "share_url": share_url,
+        "paid_at": datetime.now(timezone.utc).isoformat(), "email_result": None}
+    saved, winner = await database.finalize_created_order(finalized)
+    if saved.get("payment_id") != payment_id:
+        raise HTTPException(status_code=400, detail="Invalid payment order.")
+    if winner and gift.delivery == "email" and gift.email:
+        try:
+            result = await send_rose_email(to_email=gift.email, sender_name=gift.senderName,
+                recipient_name=gift.recipientName, message=gift.message, share_url=share_url, language=gift.language)
+        except Exception:
+            result = {"success": False, "status": "error"}
+        saved["email_result"] = result
+        # Card was durably committed, and retries must not re-send if this update fails.
+        try:
+            await database.save_order(saved)
+        except database.StorageUnavailable:
+            logger.warning("Email-result update failed for finalized payment")
+    return _paid_response(saved)
+
 @app.post("/api/payment/verify-payment")
 async def verify_payment(req: VerifyPaymentRequest):
-    """Verify Razorpay payment signature and dispatch the rose gift card."""
-    order_id = req.razorpay_order_id
-    payment_id = req.razorpay_payment_id
-    signature = req.razorpay_signature
-
-    logger.info(
-        "Verifying payment for order_id='%s', payment_id='%s' (sender='%s', recipient='%s')",
-        order_id,
-        payment_id,
-        req.senderName,
-        req.recipientName,
-    )
-
-    # Trust only a previously created order at the server-set price.
     if is_mock_key() and not mock_payments_allowed():
-        raise HTTPException(status_code=503, detail="Payment service is not configured.")
-    existing_order = await database.get_order_by_id(order_id)
-    if (
-        not existing_order
-        or existing_order.get("status") not in ("created", "PAID")
-        or existing_order.get("amount") != ROSE_PRICE_INR
-        or existing_order.get("amount_paise") != ROSE_PRICE_INR * 100
-        or existing_order.get("currency") != "INR"
-    ):
-        raise HTTPException(status_code=400, detail="Invalid payment order.")
-    is_mock_order = existing_order.get("is_mock") is True and order_id.startswith("order_mock_")
-    if (order_id.startswith("order_mock_") or existing_order.get("is_mock")) and not (
-        is_mock_order and mock_payments_allowed()
-    ):
-        raise HTTPException(status_code=400, detail="Invalid payment order.")
+        raise _temporary()
+    order = await database.get_order_by_id(req.razorpay_order_id)
+    mock = _validate_saved_order(order, req.razorpay_order_id)
+    if not mock:
+        expected = hmac.new(RAZORPAY_KEY_SECRET.encode(), f"{req.razorpay_order_id}|{req.razorpay_payment_id}".encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected.encode(), req.razorpay_signature.encode()):
+            raise HTTPException(status_code=400, detail="Invalid payment signature.")
+        if order.get("status") != "PAID":
+            payment = await _fetch_payment(req.razorpay_payment_id)
+            _validate_captured(payment, order, req.razorpay_payment_id)
+    return await _finalize_payment(order, req.razorpay_payment_id)
 
-    # Verify signature
-    is_valid = False
-    if is_mock_order and mock_payments_allowed():
-        # In mock testing mode, accept mock signature
-        logger.info("Mock signature accepted for testing mode: %s / %s", order_id, payment_id)
-        is_valid = True
-    else:
-        try:
-            client = get_razorpay_client()
-            client.utility.verify_payment_signature(
-                {
-                    "razorpay_order_id": order_id,
-                    "razorpay_payment_id": payment_id,
-                    "razorpay_signature": signature,
-                }
-            )
-            is_valid = True
-            logger.info("Razorpay SDK signature check passed for order_id: %s", order_id)
-        except razorpay.errors.SignatureVerificationError:
-            logger.warning("SDK signature check failed for order_id: %s. Attempting fallback HMAC SHA256", order_id)
-            # Check manual HMAC SHA256 fallback
-            generated_signature = hmac.new(
-                RAZORPAY_KEY_SECRET.encode("utf-8"),
-                f"{order_id}|{payment_id}".encode("utf-8"),
-                hashlib.sha256,
-            ).hexdigest()
-            is_valid = hmac.compare_digest(generated_signature, signature)
-            if is_valid:
-                logger.info("Fallback HMAC signature verification passed for order_id: %s", order_id)
-            else:
-                logger.error("Fallback HMAC signature mismatch for order_id: %s", order_id)
-        except Exception as e:
-            logger.error("Unexpected error during signature verification for order_id '%s': %s", order_id, e, exc_info=True)
-            is_valid = False
+class RecoverPaymentRequest(BaseModel):
+    orderId: str = Field(..., min_length=1, max_length=128)
+    recoveryToken: str = Field(..., min_length=32, max_length=128)
 
-    if not is_valid:
-        logger.warning(
-            "Payment verification REJECTED for order_id='%s', payment_id='%s'. Invalid signature.",
-            order_id,
-            payment_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid payment signature. Payment verification failed.",
-        )
+@app.post("/api/payment/recover")
+async def recover_payment(req: RecoverPaymentRequest):
+    order = await database.get_order_by_id(req.orderId)
+    if not order or not order.get("recovery_hash") or not hmac.compare_digest(order["recovery_hash"], hashlib.sha256(req.recoveryToken.encode()).hexdigest()):
+        raise HTTPException(status_code=404, detail="Payment recovery not available.")
+    mock = _validate_saved_order(order, req.orderId)
+    if order.get("status") == "PAID":
+        return _paid_response(order)
+    if mock or is_mock_key():
+        raise _pending()
+    try:
+        payments = await asyncio.to_thread(get_razorpay_client().order.payments, req.orderId)
+    except Exception:
+        raise _temporary()
+    for payment in payments.get("items", []):
+        if payment.get("status") == "captured":
+            _validate_captured(payment, order, payment.get("id"))
+            return await _finalize_payment(order, payment["id"])
+    raise _pending()
 
-    if existing_order.get("status") == "PAID":
-        if existing_order.get("payment_id") != payment_id:
-            raise HTTPException(status_code=400, detail="Invalid payment order.")
-        return {
-            "success": True,
-            "cardId": existing_order["card_id"],
-            "shareUrl": existing_order["share_url"],
-            "delivery": existing_order["delivery"],
-            "emailResult": existing_order.get("email_result"),
-            "message": "Payment verified and rose card created successfully!",
-        }
-
-    # Generate a clean, short, URL-friendly card ID based on recipient name (e.g. 'sandal')
-    if req.cardId:
-        card_id = req.cardId.strip()
-        if re.fullmatch(r"rose-[0-9a-fA-F]{32}", card_id):
-            raise HTTPException(status_code=400, detail="Reserved card ID.")
-        existing = await database.get_order_by_card_id(card_id)
-        if existing and existing.get("order_id") != order_id:
-            raise HTTPException(status_code=400, detail="Card ID already exists.")
-    else:
-        base_slug = slugify_recipient(req.recipientName)
-        if not base_slug:
-            base_slug = "rose"
-
-        # Check for collision in database
-        candidate = base_slug
-        existing = await database.get_order_by_card_id(candidate)
-        if existing and existing.get("order_id") != order_id:
-            short_token = secrets.token_urlsafe(3).lower().replace("-", "").replace("_", "")[:4]
-            candidate = f"{base_slug}-{short_token}"
-        card_id = candidate
-
-    # Determine base frontend URL: prioritize request frontendUrl/origin if provided, else FRONTEND_URL
-    raw_frontend = (req.frontendUrl or req.origin or FRONTEND_URL).split(",")[0].strip() or FRONTEND_URL
-    frontend_base = raw_frontend.rstrip("/")
-
-    # Construct the simple, short receiver share URL without bloated query parameters (e.g. https://.../sandal)
-    share_url = f"{frontend_base}/{card_id}"
-    logger.info("Generated short rose card_id='%s' with share_url='%s'", card_id, share_url)
-
-    # Send rose email if email is provided
-    email_result = None
-    if req.email and (req.delivery == "email" or "@" in req.email):
-        try:
-            logger.info("Dispatching rose email to recipient: %s", req.email)
-            email_result = await send_rose_email(
-                to_email=req.email,
-                sender_name=req.senderName,
-                recipient_name=req.recipientName,
-                message=req.message,
-                share_url=share_url,
-                language=req.language,
-            )
-            logger.info("Email delivery result for %s: %s", req.email, email_result.get("status"))
-        except Exception as err:
-            logger.error("Failed to send rose email to %s: %s", req.email, err, exc_info=True)
-            email_result = {"success": False, "status": "error", "error": str(err)}
-
-    # Save finalized order to local JSON database
-    order_amount = (
-        existing_order.get("amount")
-        if existing_order and existing_order.get("amount") is not None
-        else ROSE_PRICE_INR
-    )
-    amount_paise = (
-        existing_order.get("amount_paise")
-        if existing_order and existing_order.get("amount_paise") is not None
-        else order_amount * 100
-    )
-    final_order = {
-        "order_id": order_id,
-        "payment_id": payment_id,
-        "is_mock": is_mock_order,
-        "amount": order_amount,
-        "amount_paise": amount_paise,
-        "currency": "INR",
-        "status": "PAID",
-        "card_id": card_id,
-        "device_id": req.deviceId or "",
-        "sender_name": req.senderName,
-        "recipient_name": req.recipientName,
-        "message": req.message,
-        "language": req.language,
-        "email": req.email,
-        "delivery": req.delivery,
-        "audio_data": req.audioData or "",
-        "share_url": share_url,
-        "paid_at": datetime.now(timezone.utc).isoformat(),
-        "email_result": email_result,
-    }
-    await database.save_order(final_order)
-    logger.info("Successfully completed order %s. Card ID: %s, Paid Amount: ₹%d", order_id, card_id, order_amount)
-
-    return {
-        "success": True,
-        "cardId": card_id,
-        "shareUrl": share_url,
-        "delivery": req.delivery,
-        "emailResult": email_result,
-        "message": "Payment verified and rose card created successfully!",
-    }
+@app.post("/api/payment/webhook")
+async def payment_webhook(request: Request):
+    if not RAZORPAY_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="Webhook not configured.")
+    body = await request.body()
+    if len(body) > 1_000_000:
+        raise HTTPException(status_code=413, detail="Webhook payload too large.")
+    expected = hmac.new(RAZORPAY_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected.encode(), request.headers.get("X-Razorpay-Signature", "").encode()):
+        raise HTTPException(status_code=400, detail="Invalid webhook signature.")
+    try:
+        data = json.loads(body)
+        if data.get("event") not in ("payment.captured", "order.paid"):
+            return {"received": True}
+        payment = data["payload"]["payment"]["entity"]
+        order_id, payment_id = payment["order_id"], payment["id"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise HTTPException(status_code=400, detail="Invalid webhook payload.")
+    if is_mock_key():
+        raise _temporary()
+    stored = await database.get_order_by_id(order_id)
+    if not stored:
+        raise _temporary()
+    if _validate_saved_order(stored, order_id):
+        raise HTTPException(status_code=400, detail="Invalid webhook order.")
+    if stored.get("status") != "PAID":
+        _validate_captured(await _fetch_payment(payment_id), stored, payment_id)
+    await _finalize_payment(stored, payment_id)
+    return {"received": True}
 
 @app.get("/api/orders")
 async def get_orders(device_id: Optional[str] = None, email: Optional[str] = None):
@@ -607,7 +595,7 @@ async def get_orders(device_id: Optional[str] = None, email: Optional[str] = Non
 
     paid_orders.sort(key=lambda x: x.get("paid_at") or x.get("created_at") or "", reverse=True)
     logger.info("Returning %d paid orders for query (device_id='%s', email='%s')", len(paid_orders), device_id, email)
-    return paid_orders
+    return [{k: v for k, v in o.items() if k != "recovery_hash"} for o in paid_orders]
 
 @app.get("/api/card/{card_id}")
 async def get_card(card_id: str):
@@ -616,7 +604,8 @@ async def get_card(card_id: str):
     order = await database.get_order_by_card_id(card_id)
     if (not order
         or order.get("status") not in ("PAID", "REDEEMED")
-        or (order.get("status") == "REDEEMED"
+        or ((order.get("status") == "REDEEMED"
+            or re.fullmatch(r"rose-[0-9a-fA-F]{32}", order.get("card_id") or ""))
             and (order.get("card_id") or "").lower() != card_id.strip().lower())):
         logger.warning("Rose card not found: card_id='%s'", card_id)
         raise HTTPException(

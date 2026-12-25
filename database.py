@@ -4,7 +4,7 @@ import logging
 from typing import List, Optional, Dict, Any
 from pathlib import Path
 
-from config import ORDERS_FILE, SUPABASE_URL, SUPABASE_KEY, ROSE_PRICE_INR
+from config import ORDERS_FILE, SUPABASE_URL, SUPABASE_KEY, ROSE_PRICE_INR, APP_ENV
 
 logger = logging.getLogger("sendflowers.database")
 
@@ -16,10 +16,17 @@ if SUPABASE_URL and SUPABASE_KEY:
         supabase_client: Optional[Client] = create_client(SUPABASE_URL, SUPABASE_KEY)
         logger.info("Successfully connected to Supabase Database (%s)", SUPABASE_URL)
     except Exception as exc:
-        logger.error("Failed to initialize Supabase client: %s. Falling back to local JSON file.", exc)
+        logger.error("Failed to initialize Supabase client: %s. Remote storage unavailable.", exc)
         supabase_client = None
 else:
     logger.info("Supabase credentials not configured. Using local JSON store at: %s", ORDERS_FILE)
+
+class StorageUnavailable(Exception):
+    """A configured remote database cannot be safely read or written."""
+
+def require_storage():
+    if (SUPABASE_URL or SUPABASE_KEY or APP_ENV in ("prod", "production", "live")) and supabase_client is None:
+        raise StorageUnavailable("Configured database unavailable")
 
 # Local JSON Lock
 _lock = asyncio.Lock()
@@ -136,6 +143,7 @@ def _row_to_order(row: Dict[str, Any]) -> Dict[str, Any]:
 
 async def get_all_orders() -> List[Dict[str, Any]]:
     """Retrieve all orders from Supabase or fallback JSON file."""
+    require_storage()
     if supabase_client:
         try:
             # Run in thread pool to prevent blocking asyncio event loop
@@ -149,13 +157,14 @@ async def get_all_orders() -> List[Dict[str, Any]]:
             logger.debug("Supabase retrieved %d orders", len(orders))
             return orders
         except Exception as exc:
-            logger.error("Supabase error in get_all_orders: %s. Falling back to local file.", exc)
+            raise StorageUnavailable("Remote storage operation failed") from exc
 
     async with _lock:
         return _read_orders_sync()
 
 async def get_order_by_id(order_id: str) -> Optional[Dict[str, Any]]:
     """Find an order by order_id."""
+    require_storage()
     if supabase_client:
         try:
             res = await asyncio.to_thread(
@@ -169,7 +178,7 @@ async def get_order_by_id(order_id: str) -> Optional[Dict[str, Any]]:
                 return _row_to_order(res.data[0])
             return None
         except Exception as exc:
-            logger.error("Supabase error in get_order_by_id: %s. Falling back to local file.", exc)
+            raise StorageUnavailable("Remote storage operation failed") from exc
 
     async with _lock:
         orders = _read_orders_sync()
@@ -180,6 +189,7 @@ async def get_order_by_id(order_id: str) -> Optional[Dict[str, Any]]:
 
 async def get_order_by_card_id(card_id: str) -> Optional[Dict[str, Any]]:
     """Find an order by unique card_id or recipient name slug."""
+    require_storage()
     clean_id = (card_id or "").strip()
     if not clean_id:
         return None
@@ -222,7 +232,7 @@ async def get_order_by_card_id(card_id: str) -> Optional[Dict[str, Any]]:
                 return _row_to_order(res_recip.data[0])
             return None
         except Exception as exc:
-            logger.error("Supabase error in get_order_by_card_id: %s. Falling back to local file.", exc)
+            raise StorageUnavailable("Remote storage operation failed") from exc
 
     async with _lock:
         orders = _read_orders_sync()
@@ -251,6 +261,7 @@ async def create_coupon_order(order: Dict[str, Any]) -> tuple[Dict[str, Any], bo
     Do not fall back to a second database after an ambiguous remote insert.
     Repeated requests can retrieve the winning record instead.
     """
+    require_storage()
     order_id = order["order_id"]
     if supabase_client:
         try:
@@ -269,13 +280,13 @@ async def create_coupon_order(order: Dict[str, Any]) -> tuple[Dict[str, Any], bo
             return order, True
         except Exception as exc:
             if getattr(exc, "code", None) != "23505":
-                raise
+                raise StorageUnavailable("Coupon insert failed") from exc
             res = await asyncio.to_thread(
                 lambda: supabase_client.table("orders").select("*")
                 .eq("order_id", order_id).limit(1).execute()
             )
             if not res.data:
-                raise
+                raise StorageUnavailable("Coupon conflict could not be resolved") from exc
             return _row_to_order(res.data[0]), False
 
     async with _lock:
@@ -289,6 +300,7 @@ async def create_coupon_order(order: Dict[str, Any]) -> tuple[Dict[str, Any], bo
 
 async def save_order(order: Dict[str, Any]) -> Dict[str, Any]:
     """Insert a new order or update existing order matching order_id."""
+    require_storage()
     order_id = order.get("order_id")
     if supabase_client and order_id:
         try:
@@ -315,7 +327,7 @@ async def save_order(order: Dict[str, Any]) -> Dict[str, Any]:
             logger.info("Saved order to Supabase: %s (card_id=%s, status=%s)", order_id, order.get("card_id"), order.get("status"))
             return order
         except Exception as exc:
-            logger.error("Supabase error in save_order: %s. Falling back to local file.", exc)
+            raise StorageUnavailable("Remote storage operation failed") from exc
 
     async with _lock:
         orders = _read_orders_sync()
@@ -329,6 +341,7 @@ async def save_order(order: Dict[str, Any]) -> Dict[str, Any]:
 
 async def update_order(order_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Update fields on an existing order."""
+    require_storage()
     if supabase_client:
         try:
             current = await get_order_by_id(order_id)
@@ -337,7 +350,7 @@ async def update_order(order_id: str, updates: Dict[str, Any]) -> Optional[Dict[
                 return await save_order(current)
             return None
         except Exception as exc:
-            logger.error("Supabase error in update_order: %s. Falling back to local file.", exc)
+            raise StorageUnavailable("Remote storage operation failed") from exc
 
     async with _lock:
         orders = _read_orders_sync()
@@ -347,3 +360,39 @@ async def update_order(order_id: str, updates: Dict[str, Any]) -> Optional[Dict[
                 _write_orders_sync(orders)
                 return o
         return None
+
+async def finalize_created_order(order: Dict[str, Any]) -> tuple[Dict[str, Any], bool]:
+    """Durable compare-and-set; the single winner may attempt email delivery."""
+    require_storage()
+    order_id = order["order_id"]
+    if supabase_client:
+        try:
+            row = _prepare_supabase_row(order)
+            def update(row):
+                return supabase_client.table("orders").update(row).eq("order_id", order_id).eq("status", "created").execute()
+            try:
+                res = await asyncio.to_thread(update, row)
+            except Exception as exc:
+                if "Could not find the" not in str(exc) and "PGRST204" not in str(exc):
+                    raise
+                res = await asyncio.to_thread(update, _prepare_fallback_row(order))
+            if res.data:
+                return _row_to_order(res.data[0]), True
+            existing = await get_order_by_id(order_id)
+            if existing and existing.get("status") == "PAID":
+                return existing, False
+            raise StorageUnavailable("Payment order changed or unavailable")
+        except Exception as exc:
+            raise StorageUnavailable("Payment finalization failed") from exc
+    async with _lock:
+        orders = _read_orders_sync()
+        for existing in orders:
+            if existing.get("order_id") != order_id:
+                continue
+            if existing.get("status") == "created":
+                existing.update(order)
+                _write_orders_sync(orders)
+                return existing, True
+            if existing.get("status") == "PAID":
+                return existing, False
+        raise StorageUnavailable("Payment order changed or unavailable")

@@ -117,6 +117,7 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
     async def real_order(self, **kwargs):
         patch.object(main, "is_mock_key", return_value=False).start()
         patch.object(main, "APP_ENV", "prod").start()
+        patch.object(main, "RAZORPAY_MODE", "prod").start()
         self.gateway.return_value.order.create.return_value = dict(id="order_paid", amount=main.ROSE_PRICE_INR * 100, currency="INR")
         self.gateway.return_value.payment.fetch.return_value = self.captured()
         return await main.create_payment_order(main.CreateOrderRequest(**(self.card | kwargs)))
@@ -132,6 +133,27 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(exc.exception.status_code, status)
         self.assertEqual((await database.get_order_by_id("order_paid"))["status"], "created")
         self.email.assert_not_awaited()
+
+    async def test_nonidentifying_conversion_logs_once(self):
+        await self.real_order(analyticsSource="instagram", delivery="email", email="private@example.test")
+        with self.assertLogs("sendflowers.conversion", level="INFO") as logs:
+            await asyncio.gather(*[main.verify_payment(self.paid()) for _ in range(4)])
+            req=self.redeem(analyticsSource="person@example.test")
+            await main.redeem_coupon(req)
+            await main.redeem_coupon(req)
+        self.assertEqual(len(logs.output),2)
+        self.assertIn('"event":"paid_verified","amount_inr":99,"source":"instagram"',logs.output[0])
+        self.assertIn('"event":"free_verified","amount_inr":0,"source":"not_attributed"',logs.output[1])
+        self.assertNotIn("@",str(logs.output))
+        self.assertNotIn("device",str(logs.output))
+        self.assertNotIn("order_paid",str(logs.output))
+        self.assertIsNone(req.analyticsSource)
+
+    async def test_test_mode_payment_not_counted_as_revenue(self):
+        await self.real_order(analyticsSource="instagram")
+        with patch.object(main, "RAZORPAY_MODE", "test"), patch.object(main.analytics_logger, "info") as log:
+            self.assertTrue((await main.verify_payment(self.paid()))["success"])
+            log.assert_not_called()
 
     async def test_concurrent_captured_and_durable_before_email(self):
         await self.real_order(delivery="email", email="recipient@example.test")

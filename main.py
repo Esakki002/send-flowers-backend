@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 import logging
 
 from fastapi import FastAPI, HTTPException, status, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 import razorpay
@@ -131,6 +131,46 @@ def log_conversion(event, amount, source):
     if APP_ENV not in ("prod", "production", "live") or (event == "paid_verified" and RAZORPAY_MODE != "prod"):
         return
     analytics_logger.info("conversion %s", json.dumps({"event": event, "amount_inr": amount, "source": analytics_source(source)}, separators=(",", ":")))
+
+BROWSER_ANALYTICS_EVENTS = frozenset(("visit", "demo", "checkout", "paid_observed", "free_observed"))
+BROWSER_ANALYTICS_SOURCES = ANALYTICS_SOURCES | {"internal_test"}
+BROWSER_ANALYTICS_ORIGINS = frozenset(("https://sendflowers.site", "https://www.sendflowers.site"))
+browser_analytics_logger = logging.getLogger("sendflowers.browser_analytics")
+
+@app.post("/api/analytics/event", status_code=204)
+async def browser_analytics_event(request: Request):
+    """Static-site fallback, aggregate-only and separate from verified conversions."""
+    if request.headers.get("origin") not in BROWSER_ANALYTICS_ORIGINS or request.url.query:
+        raise HTTPException(status_code=403, detail="Invalid analytics origin.")
+    if request.headers.get("dnt") == "1" or request.headers.get("sec-gpc") == "1":
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    if APP_ENV not in ("prod", "production", "live"):
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=415, detail="Invalid analytics content type.")
+    try:
+        if int(request.headers.get("content-length", "0")) > 256:
+            raise HTTPException(status_code=413, detail="Analytics payload too large.")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid analytics payload.")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 256:
+            raise HTTPException(status_code=413, detail="Analytics payload too large.")
+        body.extend(chunk)
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeError):
+        raise HTTPException(status_code=400, detail="Invalid analytics payload.")
+    if (not isinstance(payload, dict) or set(payload) != {"event", "source"}
+        or not isinstance(payload["event"], str) or payload["event"] not in BROWSER_ANALYTICS_EVENTS
+        or not isinstance(payload["source"], str) or payload["source"] not in BROWSER_ANALYTICS_SOURCES):
+        raise HTTPException(status_code=400, detail="Invalid analytics payload.")
+    browser_analytics_logger.info("browser_event %s", json.dumps({
+        "event": payload["event"], "source": payload["source"], "collector": "render_fallback",
+        "internal_test": payload["source"] == "internal_test", "count": 1,
+    }, separators=(",", ":")))
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 class CreateOrderRequest(BaseModel):
     analyticsSource: Optional[str] = None

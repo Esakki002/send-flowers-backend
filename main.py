@@ -14,7 +14,7 @@ import logging
 from fastapi import FastAPI, HTTPException, status, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 import razorpay
 
 from config import (
@@ -120,7 +120,25 @@ app.add_middleware(
 )
 
 # Request Models with validation & size limits
+ANALYTICS_SOURCES = frozenset(("unattributed", "instagram", "reddit", "linkedin", "facebook", "google", "whatsapp", "youtube", "x", "other"))
+analytics_logger = logging.getLogger("sendflowers.conversion")
+
+def analytics_source(value):
+    return value if isinstance(value, str) and value in ANALYTICS_SOURCES else "not_attributed"
+
+def log_conversion(event, amount, source):
+    # Atomic completion winners only; no order IDs, user identifiers, gift details, or raw UTM.
+    if APP_ENV not in ("prod", "production", "live") or (event == "paid_verified" and RAZORPAY_MODE != "prod"):
+        return
+    analytics_logger.info("conversion %s", json.dumps({"event": event, "amount_inr": amount, "source": analytics_source(source)}, separators=(",", ":")))
+
 class CreateOrderRequest(BaseModel):
+    analyticsSource: Optional[str] = None
+
+    @field_validator("analyticsSource", mode="before")
+    @classmethod
+    def sanitize_analytics_source(cls, value):
+        return value if isinstance(value, str) and value in ANALYTICS_SOURCES else None
     senderName: str = Field(..., min_length=1, max_length=100)
     recipientName: str = Field(..., min_length=1, max_length=100)
     message: str = Field(..., min_length=1, max_length=500)
@@ -219,6 +237,7 @@ async def redeem_coupon(req: CouponRedeemRequest):
     stored, created = await database.create_coupon_order(order)
     if not created:
         return _coupon_response(stored)
+    log_conversion("free_verified", 0, req.analyticsSource)
     if req.delivery == "email":
         try:
             email_result = await send_rose_email(
@@ -492,6 +511,8 @@ async def _finalize_payment(order, payment_id):
     saved, winner = await database.finalize_created_order(finalized)
     if saved.get("payment_id") != payment_id:
         raise HTTPException(status_code=400, detail="Invalid payment order.")
+    if winner and not order.get("is_mock"):
+        log_conversion("paid_verified", saved["amount"], gift.analyticsSource)
     if winner and gift.delivery == "email" and gift.email:
         try:
             result = await send_rose_email(to_email=gift.email, sender_name=gift.senderName,

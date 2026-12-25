@@ -162,6 +162,26 @@ async def get_all_orders() -> List[Dict[str, Any]]:
     async with _lock:
         return _read_orders_sync()
 
+async def get_orders_for_owner(device_id=None, email=None) -> List[Dict[str, Any]]:
+    """Fetch only completed orders matching owner selector before transfer."""
+    require_storage()
+    if not device_id and not email:
+        return []
+    if supabase_client:
+        try:
+            def query():
+                table = supabase_client.table("orders")
+                base = table.select("*").in_("status", ["PAID", "REDEEMED"])
+                if device_id:
+                    return base.eq("device_id", device_id).execute()
+                # Exact comparison is rechecked in the API after the case-insensitive lookup.
+                return base.ilike("email", email.strip()).execute()
+            rows = await asyncio.to_thread(query)
+            return [_row_to_order(row) for row in (rows.data or [])]
+        except Exception as exc:
+            raise StorageUnavailable("Remote storage operation failed") from exc
+    return await get_all_orders()
+
 async def get_order_by_id(order_id: str) -> Optional[Dict[str, Any]]:
     """Find an order by order_id."""
     require_storage()

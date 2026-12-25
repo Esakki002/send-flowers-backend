@@ -4,7 +4,7 @@ import logging
 from typing import List, Optional, Dict, Any
 from pathlib import Path
 
-from config import ORDERS_FILE, SUPABASE_URL, SUPABASE_KEY
+from config import ORDERS_FILE, SUPABASE_URL, SUPABASE_KEY, ROSE_PRICE_INR
 
 logger = logging.getLogger("sendflowers.database")
 
@@ -76,6 +76,15 @@ def _prepare_supabase_row(order: Dict[str, Any]) -> Dict[str, Any]:
     delivery = order.get("delivery") or details.get("delivery") or "link"
     audio_data = order.get("audio_data") or details.get("audioData") or None
 
+    amount = order.get("amount")
+    if amount is None:
+        amount = details.get("amount")
+    if amount is None:
+        amount = ROSE_PRICE_INR
+    amount_paise = order.get("amount_paise")
+    if amount_paise is None:
+        amount_paise = amount * 100
+
     return {
         "order_id": order.get("order_id"),
         "card_id": order.get("card_id"),
@@ -88,8 +97,8 @@ def _prepare_supabase_row(order: Dict[str, Any]) -> Dict[str, Any]:
         "language": language,
         "email": email_val,
         "delivery": delivery,
-        "amount": order.get("amount") or details.get("amount") or 99,
-        "amount_paise": order.get("amount_paise") or 9900,
+        "amount": amount,
+        "amount_paise": amount_paise,
         "currency": order.get("currency") or "INR",
         "status": order.get("status") or "created",
         "share_url": order.get("share_url"),
@@ -204,6 +213,7 @@ async def get_order_by_card_id(card_id: str) -> Optional[Dict[str, Any]]:
                 lambda: supabase_client.table("orders")
                 .select("*")
                 .ilike("recipient_name", clean_id)
+                .neq("status", "REDEEMED")
                 .order("created_at", desc=True)
                 .limit(1)
                 .execute()
@@ -228,10 +238,54 @@ async def get_order_by_card_id(card_id: str) -> Optional[Dict[str, Any]]:
                 return o
         # 3. Fallback: match recipient_name
         for o in orders:
+            if o.get("status") == "REDEEMED":
+                continue
             recip = o.get("recipient_name") or (o.get("details") or {}).get("recipientName")
             if recip and str(recip).strip().lower() == clean_lower:
                 return o
         return None
+
+async def create_coupon_order(order: Dict[str, Any]) -> tuple[Dict[str, Any], bool]:
+    """Atomically claim a coupon redemption ID; only the winner dispatches email.
+
+    Do not fall back to a second database after an ambiguous remote insert.
+    Repeated requests can retrieve the winning record instead.
+    """
+    order_id = order["order_id"]
+    if supabase_client:
+        try:
+            row = _prepare_supabase_row(order)
+            try:
+                await asyncio.to_thread(
+                    lambda: supabase_client.table("orders").insert(row).execute()
+                )
+            except Exception as schema_exc:
+                if "Could not find the" in str(schema_exc) or "PGRST204" in str(schema_exc):
+                    await asyncio.to_thread(
+                        lambda: supabase_client.table("orders").insert(_prepare_fallback_row(order)).execute()
+                    )
+                else:
+                    raise
+            return order, True
+        except Exception as exc:
+            if getattr(exc, "code", None) != "23505":
+                raise
+            res = await asyncio.to_thread(
+                lambda: supabase_client.table("orders").select("*")
+                .eq("order_id", order_id).limit(1).execute()
+            )
+            if not res.data:
+                raise
+            return _row_to_order(res.data[0]), False
+
+    async with _lock:
+        orders = _read_orders_sync()
+        for existing in orders:
+            if existing.get("order_id") == order_id:
+                return existing, False
+        orders.append(order)
+        _write_orders_sync(orders)
+        return order, True
 
 async def save_order(order: Dict[str, Any]) -> Dict[str, Any]:
     """Insert a new order or update existing order matching order_id."""

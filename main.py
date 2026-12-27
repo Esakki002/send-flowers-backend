@@ -42,6 +42,7 @@ import database
 from email_service import send_rose_email
 from gift_options import GiftOptions, prepare_new_options, stored_options, lock_metadata, timed_email_content
 from rate_limiter import RateLimitAndSecurityMiddleware
+from owner_analytics_auth import router as owner_analytics_router
 
 # Configure structured logging for the entire backend application
 logging.basicConfig(
@@ -98,6 +99,8 @@ async def sanitized_gift_validation(request: Request, exc: RequestValidationErro
         # FastAPI's default 422 contains the rejected input (including photos and private messages).
         return JSONResponse(status_code=422, content={"detail": "Invalid gift or checkout details. Check the photo, countdown and required fields."}, headers={"Cache-Control": "no-store"})
     return await request_validation_exception_handler(request, exc)
+
+app.include_router(owner_analytics_router)
 
 # 1. Security headers & Rate limiting middleware
 app.add_middleware(RateLimitAndSecurityMiddleware)

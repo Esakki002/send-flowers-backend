@@ -25,13 +25,14 @@ class AnalyticsFallbackTests(unittest.TestCase):
 
     def test_aggregate_fields_and_internal_test(self):
         with self.assertLogs("sendflowers.browser_analytics",level="INFO") as logs:
-            for source in ("instagram","internal_test"):
+            for source in ("instagram","pinterest","internal_test"):
                 response=self.client.post(self.endpoint,json=self.event | {"source":source},headers=self.headers)
                 self.assertEqual(response.status_code,204)
                 self.assertEqual(response.headers["Cache-Control"],"no-store")
-        self.assertEqual(len(logs.output),2)
+        self.assertEqual(len(logs.output),3)
         self.assertIn('"collector":"render_fallback","internal_test":false,"count":1',logs.output[0])
-        self.assertIn('"source":"internal_test","collector":"render_fallback","internal_test":true',logs.output[1])
+        self.assertIn('"source":"pinterest","collector":"render_fallback","internal_test":false',logs.output[1])
+        self.assertIn('"source":"internal_test","collector":"render_fallback","internal_test":true',logs.output[2])
         self.assertNotIn("https://",str(logs.output))
 
     def test_reject_bad_input_without_logging_raw_data(self):
@@ -49,7 +50,7 @@ class AnalyticsFallbackTests(unittest.TestCase):
     def test_privacy_and_test_environment(self):
         with self.assertNoLogs("sendflowers.browser_analytics",level="INFO"):
             for hdr in ("DNT","Sec-GPC"):
-                self.assertEqual(self.client.post(self.endpoint,json=self.event,headers=self.headers | {hdr:"1"}).status_code,204)
+                self.assertEqual(self.client.post(self.endpoint,json=self.event | {"source":"pinterest"},headers=self.headers | {hdr:"1"}).status_code,204)
             with patch.object(main,"APP_ENV","test"):
                 self.assertEqual(self.client.post(self.endpoint,json=self.event,headers=self.headers).status_code,204)
 

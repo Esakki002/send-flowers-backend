@@ -149,6 +149,22 @@ class CheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("order_paid",str(logs.output))
         self.assertIsNone(req.analyticsSource)
 
+    async def test_pinterest_verified_conversions_and_internal_test(self):
+        await self.real_order(analyticsSource="pinterest")
+        with self.assertLogs("sendflowers.conversion", level="INFO") as logs:
+            await main.verify_payment(self.paid())
+            await main.redeem_coupon(self.redeem(analyticsSource="pinterest"))
+            main.log_conversion("paid_verified", 99, "internal_test")
+        self.assertEqual(len(logs.output), 3)
+        self.assertIn('"event":"paid_verified","amount_inr":99,"source":"pinterest"', logs.output[0])
+        self.assertIn('"event":"free_verified","amount_inr":0,"source":"pinterest"', logs.output[1])
+        self.assertIn('"event":"paid_verified","amount_inr":99,"source":"not_attributed"', logs.output[2])
+        self.assertIsNone(self.redeem(analyticsSource="internal_test").analyticsSource)
+        self.assertIsNone(self.redeem(analyticsSource="invalid").analyticsSource)
+        self.assertNotIn("@", str(logs.output))
+        self.assertNotIn("device", str(logs.output))
+        self.assertNotIn("order_paid", str(logs.output))
+
     async def test_test_mode_payment_not_counted_as_revenue(self):
         await self.real_order(analyticsSource="instagram")
         with patch.object(main, "RAZORPAY_MODE", "test"), patch.object(main.analytics_logger, "info") as log:

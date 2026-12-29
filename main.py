@@ -133,7 +133,7 @@ app.add_middleware(
 )
 
 # Request Models with validation & size limits
-ANALYTICS_SOURCES = frozenset(("unattributed", "instagram", "reddit", "linkedin", "facebook", "google", "whatsapp", "youtube", "x", "other"))
+ANALYTICS_SOURCES = frozenset(("unattributed", "instagram", "reddit", "linkedin", "facebook", "google", "whatsapp", "youtube", "pinterest", "x", "other"))
 analytics_logger = logging.getLogger("sendflowers.conversion")
 
 def analytics_source(value):
